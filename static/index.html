@@ -18,6 +18,9 @@
     <symbol id="terminalIconData" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"/></symbol>
     <symbol id="terminalIconBot" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M1 13v3m22-3v3M9 13h.01M15 13h.01M9 17h6"/></symbol>
     <symbol id="terminalIconManual" viewBox="0 0 24 24"><path d="M6 3v3m0 8v7m6-18v9m0 7v2m6-18v3m0 8v7"/><path d="M4 6h4v8H4zm6 6h4v7h-4zm6-6h4v8h-4z"/></symbol>
+    <symbol id="terminalIconAnalytics" viewBox="0 0 24 24"><path d="M4 4v16h17M8 16v-3m4 3V9m4 7V6m4 10v-5"/></symbol>
+    <symbol id="terminalIconSettings" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/><circle cx="8" cy="6" r="2" fill="var(--panel)"/><circle cx="16" cy="12" r="2" fill="var(--panel)"/><circle cx="11" cy="18" r="2" fill="var(--panel)"/></symbol>
+    <symbol id="terminalIconMore" viewBox="0 0 24 24"><path d="M5 12h.01m6.99 0h.01m6.99 0h.01" stroke-width="3"/></symbol>
     <symbol id="terminalIconSidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m7-11-3 3 3 3"/></symbol>
   </svg>
   <aside class="terminal-sidebar" aria-label="DeltaBot terminal">
@@ -34,6 +37,11 @@
       <button type="button" class="vbtn" id="navData" data-view="data" title="Data Lab"><svg aria-hidden="true"><use href="#terminalIconData"/></svg><span class="nav-label">Data Lab</span><span class="nav-short">Data</span></button>
       <button type="button" class="vbtn" data-view="bot" title="Bot Operations"><svg aria-hidden="true"><use href="#terminalIconBot"/></svg><span class="nav-label">Bot Operations</span><span class="nav-short">Bot Ops</span><span id="terminalBotActive" class="nav-runner hidden" title="Runner active"><span class="nav-runner-label">Active</span></span></button>
       <button type="button" class="vbtn" data-view="manual" title="Manual Trade"><svg aria-hidden="true"><use href="#terminalIconManual"/></svg><span class="nav-label">Manual Trade</span><span class="nav-short">Manual</span></button>
+      <button type="button" id="terminalMoreToggle" class="vbtn mobile-more-toggle" aria-controls="terminalMoreMenu" aria-expanded="false"><svg aria-hidden="true"><use href="#terminalIconMore"/></svg><span>More</span></button>
+      <div id="terminalMoreMenu" class="terminal-more-menu">
+        <button type="button" class="vbtn" data-view="analytics" title="Analytics &amp; History"><svg aria-hidden="true"><use href="#terminalIconAnalytics"/></svg><span class="nav-label">Analytics &amp; History</span><span class="nav-short">Analytics</span></button>
+        <button type="button" class="vbtn" data-view="settings" title="Settings &amp; API"><svg aria-hidden="true"><use href="#terminalIconSettings"/></svg><span class="nav-label">Settings &amp; API</span><span class="nav-short">Settings</span></button>
+      </div>
     </nav>
     <div class="terminal-sidebar-footer">
       <div class="sidebar-account">
@@ -56,8 +64,13 @@
         <div class="command-quick">
           <button id="syncBtn" class="btn btn-sync">Sync Data</button>
           <button id="addCoinBtn" class="btn btn-ghost btn-sm" title="Add another perpetual futures symbol">+ Coin</button>
+          <div class="currency-toggle" role="group" aria-label="Display currency">
+            <button type="button" id="terminalCurrencyInr" title="Display amounts in Indian rupees" aria-pressed="true">INR</button>
+            <button type="button" id="terminalCurrencyUsd" title="Display amounts in US dollars" aria-pressed="false">USD</button>
+          </div>
         </div>
         <div class="command-telemetry">
+          <span class="command-equity" title="Active account equity"><span>Equity</span> <b class="mono" id="terminalHeaderEquity">—</b></span>
           <span id="botBadge" class="badge badge-bot-off" title="Bot runner status" role="status">BOT UNKNOWN</span>
           <button type="button" id="terminalLossGuard" class="loss-guard" title="Daily loss guardrail · Open Bot Account Settings">
             <span class="loss-guard-label">Daily loss</span>
@@ -947,6 +960,107 @@
       </div>
     </section>
   </div>
+
+  <section id="analyticsView" class="terminal-workspace hidden" aria-labelledby="analyticsTitle">
+    <div class="terminal-workspace-head">
+      <div>
+        <h1 id="analyticsTitle">Analytics &amp; History</h1>
+        <p>All-time results from the selected journal.</p>
+      </div>
+      <div class="analytics-mode" role="group" aria-label="Analytics journal">
+        <button type="button" id="analyticsPaper" class="btn" aria-pressed="true">Paper</button>
+        <button type="button" id="analyticsLive" class="btn" aria-pressed="false">Live</button>
+      </div>
+    </div>
+    <p id="analyticsLoadStatus" class="workspace-status" role="status"></p>
+    <div class="kpis analytics-kpis" aria-label="Analytics metrics">
+      <div class="kpi"><div class="k-label">Net Profit</div><div class="k-value" id="analyticsNet">—</div><div class="k-sub" id="analyticsTotal">—</div></div>
+      <div class="kpi"><div class="k-label">Win Rate</div><div class="k-value" id="analyticsWinRate">—</div></div>
+      <div class="kpi"><div class="k-label">Profit Factor</div><div class="k-value" id="analyticsProfitFactor">—</div></div>
+      <div class="kpi"><div class="k-label">Avg Win / Avg Loss</div><div class="k-value analytics-averages"><span id="analyticsAvgWin" class="pos">—</span><span aria-hidden="true">/</span><span id="analyticsAvgLoss" class="neg">—</span></div></div>
+      <div class="kpi"><div class="k-label">Total Fees</div><div class="k-value" id="analyticsFees">—</div></div>
+    </div>
+
+    <section class="panel terminal-workspace-card" aria-labelledby="analyticsCalendarTitle">
+      <div class="terminal-workspace-head">
+        <div>
+          <h2 id="analyticsCalendarTitle">Monthly PnL</h2>
+          <p>Realized PnL by UTC close date</p>
+        </div>
+        <div class="analytics-month-controls">
+          <button type="button" id="analyticsPrevMonth" class="btn" aria-label="Previous month">‹</button>
+          <input type="month" id="analyticsMonth" min="0001-01" max="9999-12" aria-label="Calendar month">
+          <button type="button" id="analyticsNextMonth" class="btn" aria-label="Next month">›</button>
+        </div>
+      </div>
+      <div class="pnl-weekdays" aria-hidden="true"><span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span></div>
+      <div id="analyticsCalendar" class="pnl-calendar" aria-label="Daily profit and loss"></div>
+      <div class="calendar-footer">
+        <p id="analyticsDayDetail" class="hint" aria-live="polite"></p>
+        <div class="calendar-legend" aria-label="Calendar colors">
+          <span class="calendar-loss">Loss</span><span class="calendar-flat">No trades</span><span class="calendar-profit">Profit</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel terminal-workspace-card" aria-labelledby="analyticsHistoryTitle">
+      <div class="terminal-workspace-head">
+        <div>
+          <h2 id="analyticsHistoryTitle">Executed Trade History</h2>
+          <p id="analyticsTradeCount" role="status"></p>
+        </div>
+        <button type="button" id="analyticsExport" class="btn" title="Export filtered trades with PnL and fees in INR" disabled>Export CSV</button>
+      </div>
+      <div class="analytics-filters">
+        <label>Search<input type="search" id="analyticsSearch" placeholder="Search trades" autocomplete="off"></label>
+        <label>Pair<select id="analyticsPair"><option value="">All pairs</option></select></label>
+        <label>Side<select id="analyticsSide"><option value="">All sides</option><option value="LONG">Long</option><option value="SHORT">Short</option></select></label>
+      </div>
+      <div class="table-wrap analytics-table-wrap" tabindex="0" role="region" aria-label="Scrollable executed trades">
+        <table id="analyticsTrades" class="data">
+          <thead><tr><th scope="col" class="l">Entry (UTC)</th><th scope="col" class="l">Exit (UTC)</th><th scope="col" class="l">Pair</th><th scope="col" class="l">Side</th><th scope="col" class="l">Source / Strategy</th><th scope="col">Contracts</th><th scope="col">Entry price (USD)</th><th scope="col">Exit price (USD)</th><th scope="col" class="l">Reason</th><th scope="col" id="analyticsFeesHeading">Fees (INR)</th><th scope="col" id="analyticsPnlHeading">Net PnL (INR)</th></tr></thead>
+          <tbody id="analyticsTradeRows"><tr><td class="l muted" colspan="11">Loading trade history…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </section>
+
+  <section id="settingsView" class="terminal-workspace hidden" aria-labelledby="terminalSettingsTitle">
+    <div class="terminal-workspace-head">
+      <div><h1 id="terminalSettingsTitle">Settings &amp; API</h1><p>Server and connection diagnostics</p></div>
+    </div>
+    <p id="terminalDiagnosticsStatus" class="workspace-status" role="status"></p>
+    <div class="terminal-settings-grid">
+      <section class="panel terminal-workspace-card" aria-labelledby="terminalIpTitle">
+        <h2 id="terminalIpTitle">Server Public IPv4</h2>
+        <p class="hint">Use this address in the Delta Exchange API whitelist.</p>
+        <div class="settings-ip"><span id="terminalPublicIp" class="mono">—</span><button type="button" id="terminalCopyIp" class="btn" disabled>Copy IP</button></div>
+        <p id="terminalIpResult" class="workspace-status" role="status"></p>
+      </section>
+      <section class="panel terminal-workspace-card" aria-labelledby="terminalApiTitle">
+        <h2 id="terminalApiTitle">Delta Exchange Connection</h2>
+        <dl class="settings-facts">
+          <div><dt>India API key</dt><dd id="terminalMaskedKey" class="mono">—</dd></div>
+          <div><dt>Live trading</dt><dd id="terminalLiveFlag">—</dd></div>
+          <div><dt>Auto-bot live</dt><dd id="terminalAutoBotFlag">—</dd></div>
+        </dl>
+        <div class="settings-action"><button type="button" id="terminalTestApi" class="btn btn-primary">Test Connection</button><p id="terminalApiResult" class="workspace-status" role="status"></p></div>
+      </section>
+      <section class="panel terminal-workspace-card" aria-labelledby="terminalTelegramTitle">
+        <h2 id="terminalTelegramTitle">Telegram Alerts</h2>
+        <dl class="settings-facts"><div><dt>Bot and chat</dt><dd id="terminalTelegramFlag">—</dd></div></dl>
+        <div class="settings-action"><button type="button" id="terminalTestTelegram" class="btn" disabled>Send Test Alert</button><p id="terminalTelegramResult" class="workspace-status" role="status"></p></div>
+      </section>
+      <section class="panel terminal-workspace-card" aria-labelledby="terminalRuntimeTitle">
+        <h2 id="terminalRuntimeTitle">Runtime</h2>
+        <dl class="settings-facts">
+          <div><dt>Server mode</dt><dd id="terminalRuntimeMode">—</dd></div>
+          <div><dt>Dashboard authentication</dt><dd id="terminalDashboardAuth">—</dd></div>
+          <div><dt>Configured INR per USD</dt><dd id="terminalFxRate" class="mono">—</dd></div>
+        </dl>
+      </section>
+    </div>
+  </section>
 
   <!-- Custom Name Modal on "Save Result" in Research Lab -->
   <dialog id="saveResultModal" class="strat-dialog sl-save-modal">

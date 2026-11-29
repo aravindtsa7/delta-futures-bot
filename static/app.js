@@ -1406,11 +1406,20 @@ function bind() {
 const bot = { status: null, busy: false };
 const terminal = { view: "lab", status: null, pending: null, requested: 0, rendered: 0 };
 
+function setMoreMenu(open) {
+  $("terminalMoreMenu").classList.toggle("more-open", open);
+  $("terminalMoreToggle").setAttribute("aria-expanded", String(open));
+}
+
 function showView(name) {
   if (name === "research") name = "lab";
   const changed = terminal.view !== name;
   terminal.view = name;
-  document.querySelectorAll(".vbtn").forEach((b) => {
+  const moreWasOpen = $("terminalMoreToggle").getAttribute("aria-expanded") === "true";
+  if (moreWasOpen && $("terminalMoreMenu").contains(document.activeElement)) $("terminalMoreToggle").focus();
+  setMoreMenu(false);
+  $("terminalMoreToggle").classList.toggle("active", name === "analytics" || name === "settings");
+  document.querySelectorAll(".vbtn[data-view]").forEach((b) => {
     const active = b.dataset.view === name;
     b.classList.toggle("active", active);
     if (active) {
@@ -1426,6 +1435,8 @@ function showView(name) {
   $("manualView").classList.toggle("hidden", name !== "manual");
   if ($("dataView")) $("dataView").classList.toggle("hidden", name !== "data");
   if ($("strategiesView")) $("strategiesView").classList.toggle("hidden", name !== "strategies");
+  $("analyticsView").classList.toggle("hidden", name !== "analytics");
+  $("settingsView").classList.toggle("hidden", name !== "settings");
   if (history.replaceState) history.replaceState(null, "", name === "lab" ? "#research" : `#${name}`);
   if (changed) window.scrollTo(0, 0);
   clearInterval(mt.timer);
@@ -1437,6 +1448,10 @@ function showView(name) {
     dlEnter();
   } else if (name === "strategies") {
     slEnter();
+  } else if (name === "analytics") {
+    loadAnalytics();
+  } else if (name === "settings") {
+    loadDiagnostics();
   }
   requestAnimationFrame(resizeTerminalCharts);
 }
@@ -1474,7 +1489,7 @@ function renderTerminalStatus(s, request) {
   setBadge("terminalAccountMode", modeLabel || "—", modeStyle);
 
   const wallet = mode === (s?.journal_mode || s?.mode) ? s?.wallet : null;
-  $("terminalAccountEquity").textContent = inr(wallet?.total_equity_inr, false);
+  renderTerminalEquity(wallet?.total_equity_inr);
   const pnl = wallet?.today_pnl_pct;
   const limit = wallet?.daily_loss_limit_pct;
   const used = isNum(pnl) ? Math.max(0, -pnl) : null;
@@ -1964,7 +1979,7 @@ function resetBotModeDraft() {
 }
 
 function bindBot() {
-  document.querySelectorAll(".vbtn").forEach((b) => { b.onclick = () => showView(b.dataset.view); });
+  document.querySelectorAll(".vbtn[data-view]").forEach((b) => { b.onclick = () => showView(b.dataset.view); });
   $("botStep").onclick = () => botAction("Run 1 cycle", "/api/bot/step");
   $("botStart").onclick = () => {
     const mode = $("botMode").value;
@@ -3372,6 +3387,305 @@ function bindTerminalLayout() {
   });
 }
 
+/* ------------------------------------------------------------------ Analytics and settings */
+const DISPLAY_FX_RATE = 85;
+const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const tradeNumber = new Intl.NumberFormat("en-US", { maximumFractionDigits: 12 });
+const calendarMoney = {
+  INR: new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", notation: "compact", maximumFractionDigits: 1 }),
+  USD: new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 1 }),
+};
+const analytics = { mode: "paper", month: new Date().toISOString().slice(0, 7), data: null, request: null, day: null, filtered: [] };
+const diagnostics = { data: null, loading: false, testingTelegram: false };
+let displayCurrency = "INR";
+
+function displayAmount(value, signed = false) {
+  if (!isNum(value)) return "—";
+  if (displayCurrency === "INR") return inr(value, signed);
+  const sign = value < 0 ? "−" : signed && value > 0 ? "+" : "";
+  return sign + usdFormat.format(Math.abs(value) / DISPLAY_FX_RATE);
+}
+
+function renderTerminalEquity(value) {
+  terminal.equity = value;
+  const formatted = displayAmount(value);
+  $("terminalAccountEquity").textContent = formatted;
+  $("terminalHeaderEquity").textContent = formatted;
+  $("terminalHeaderEquity").title = `Active account equity ${formatted}`;
+}
+
+function changeDisplayCurrency(currency) {
+  displayCurrency = currency;
+  $("terminalCurrencyInr").setAttribute("aria-pressed", String(currency === "INR"));
+  $("terminalCurrencyUsd").setAttribute("aria-pressed", String(currency === "USD"));
+  renderTerminalEquity(terminal.equity);
+  if (analytics.data) renderAnalytics();
+}
+
+function renderAnalytics() {
+  const data = analytics.data;
+  $("analyticsNet").textContent = displayAmount(data?.net_pnl_inr, true);
+  $("analyticsNet").classList.toggle("pos", data?.net_pnl_inr > 0);
+  $("analyticsNet").classList.toggle("neg", data?.net_pnl_inr < 0);
+  $("analyticsTotal").textContent = data ? `${nf0.format(data.total_trades)} closed trades` : "—";
+  $("analyticsWinRate").textContent = data ? pct(data.win_rate_pct, false, 1) : "—";
+  $("analyticsProfitFactor").textContent = data?.profit_factor === "inf" ? "∞" :
+    isNum(data?.profit_factor) ? nf2.format(data.profit_factor) : "—";
+  $("analyticsAvgWin").textContent = displayAmount(data?.avg_win_inr);
+  $("analyticsAvgLoss").textContent = displayAmount(data?.avg_loss_inr);
+  $("analyticsFees").textContent = displayAmount(data?.total_fees_inr);
+  renderAnalyticsCalendar();
+  renderAnalyticsTrades();
+}
+
+function calendarDayDetail(date) {
+  const day = analytics.data?.calendar[date];
+  const count = day?.trades || 0;
+  const pnl = day ? displayAmount(day.net_pnl_inr, true) : displayAmount(0);
+  return `${date} UTC · ${pnl} · ${count} ${count === 1 ? "trade" : "trades"}`;
+}
+
+function renderAnalyticsCalendar() {
+  const calendar = $("analyticsCalendar");
+  const data = analytics.data?.calendar;
+  if (!data) {
+    calendar.replaceChildren();
+    $("analyticsDayDetail").textContent = "";
+    return;
+  }
+  const dates = new Date(`${analytics.month}-01T00:00:00Z`);
+  const monthEnd = new Date(dates);
+  monthEnd.setUTCMonth(monthEnd.getUTCMonth() + 1, 0);
+  const highest = Math.max(1, ...Object.values(data).map(day => Math.abs(day.net_pnl_inr)));
+  const cells = Array.from({ length: dates.getUTCDay() }, () => '<span aria-hidden="true"></span>');
+  for (let day = 1; day <= monthEnd.getUTCDate(); day++) {
+    const date = `${analytics.month}-${String(day).padStart(2, "0")}`;
+    const entry = data[date];
+    const pnl = entry?.net_pnl_inr || 0;
+    const tone = pnl > 0 ? "profit" : pnl < 0 ? "loss" : "";
+    const alpha = .08 + .29 * Math.abs(pnl) / highest;
+    const amount = entry ? calendarMoney[displayCurrency].format(pnl / (displayCurrency === "USD" ? DISPLAY_FX_RATE : 1)) : "";
+    const detail = esc(calendarDayDetail(date));
+    cells.push(`<button type="button" class="pnl-day ${tone}" data-calendar-date="${date}" style="--pnl-intensity:${alpha.toFixed(3)}" title="${detail}" aria-label="${detail}" aria-pressed="${date === analytics.day}"><span>${day}</span><strong>${esc(amount)}</strong></button>`);
+  }
+  calendar.innerHTML = cells.join("");
+  $("analyticsDayDetail").textContent = analytics.day ? calendarDayDetail(analytics.day) : "Select a day for exact PnL and trade count.";
+}
+
+function renderAnalyticsTrades() {
+  const search = $("analyticsSearch").value.trim().toLowerCase();
+  const pair = $("analyticsPair").value;
+  const side = $("analyticsSide").value;
+  const all = analytics.data?.trades || [];
+  analytics.filtered = all.filter(trade => (!pair || pair === trade.symbol) && (!side || side === trade.side) &&
+    (!search || [trade.symbol, trade.side, trade.strategy, trade.source, trade.reason, trade.entry_time, trade.exit_time]
+      .some(value => String(value ?? "").toLowerCase().includes(search))));
+  $("analyticsFeesHeading").textContent = `Fees (${displayCurrency})`;
+  $("analyticsPnlHeading").textContent = `Net PnL (${displayCurrency})`;
+  $("analyticsExport").disabled = !analytics.filtered.length;
+  $("analyticsTradeCount").textContent = analytics.data ? `${nf0.format(analytics.filtered.length)} of ${nf0.format(all.length)} trades` : "";
+  const num = value => isNum(value) ? tradeNumber.format(value) : "—";
+  const stamp = value => value ? esc(value.replace("T", " ").slice(0, 19)) : "—";
+  $("analyticsTradeRows").innerHTML = analytics.filtered.length ? analytics.filtered.map(trade =>
+    `<tr>${td(stamp(trade.entry_time), "l mono")}${td(stamp(trade.exit_time), "l mono")}${td(esc(trade.symbol || "—"), "l")}${td(sideTag(trade.side || "—"), "l")}
+    ${td(esc([trade.source, trade.strategy].filter(Boolean).join(" / ") || "—"), "l")}${td(num(trade.contracts))}
+    ${td(num(trade.entry_price))}${td(num(trade.exit_price))}${td(esc(trade.reason || "—"), "l")}
+    ${td(displayAmount(trade.fees_inr))}${td(displayAmount(trade.net_pnl_inr, true), cls(trade.net_pnl_inr))}</tr>`).join("") :
+    `<tr><td class="l muted" colspan="11">${analytics.request ? "Loading trade history…" : !analytics.data ? "Trade history unavailable." : all.length ? "No trades match these filters." : "No closed trades in this journal."}</td></tr>`;
+}
+
+async function loadAnalytics() {
+  analytics.request?.abort();
+  const request = new AbortController();
+  analytics.request = request;
+  analytics.day = null;
+  analytics.data = null;
+  $("analyticsMonth").value = analytics.month;
+  $("analyticsPrevMonth").disabled = analytics.month === "0001-01";
+  $("analyticsNextMonth").disabled = analytics.month === "9999-12";
+  $("analyticsPaper").setAttribute("aria-pressed", String(analytics.mode === "paper"));
+  $("analyticsLive").setAttribute("aria-pressed", String(analytics.mode === "live"));
+  const status = $("analyticsLoadStatus");
+  status.textContent = "Loading journal…";
+  status.classList.remove("neg");
+  renderAnalytics();
+  try {
+    const query = new URLSearchParams({ mode: analytics.mode, month: analytics.month });
+    const data = await api("/api/analytics/summary?" + query, { signal: request.signal });
+    if (request.signal.aborted) return;
+    analytics.data = data;
+    const pairs = [...new Set(data.trades.map(trade => trade.symbol).filter(Boolean))].sort();
+    setOptions($("analyticsPair"), [["", "All pairs"], ...pairs]);
+    status.textContent = "";
+  } catch (e) {
+    if (request.signal.aborted) return;
+    status.textContent = `Journal unavailable. ${e.message}`;
+    status.classList.add("neg");
+  } finally {
+    if (!request.signal.aborted) {
+      analytics.request = null;
+      renderAnalytics();
+    }
+  }
+}
+
+function changeAnalyticsMonth(offset) {
+  const date = new Date(`${analytics.month}-01T00:00:00Z`);
+  date.setUTCMonth(date.getUTCMonth() + offset);
+  analytics.month = date.toISOString().slice(0, 7);
+  loadAnalytics();
+}
+
+function exportAnalyticsCsv() {
+  if (!analytics.filtered.length) return;
+  const columns = [
+    ["entry_time"], ["exit_time"], ["symbol"], ["side"], ["source"], ["strategy"], ["contracts"],
+    ["entry_price", "entry_price_usd"], ["exit_price", "exit_price_usd"], ["reason"], ["fees_inr"], ["net_pnl_inr"],
+  ];
+  const cell = value => {
+    if (value == null) return "";
+    let text = String(value);
+    if (typeof value === "string" && /^[\s]*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text;
+    return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  };
+  const lines = [columns.map(([field, heading]) => heading || field).join(","),
+    ...analytics.filtered.map(trade => columns.map(([field]) => cell(trade[field])).join(","))];
+  const link = document.createElement("a");
+  const url = URL.createObjectURL(new Blob([lines.join("\r\n")], { type: "text/csv;charset=utf-8" }));
+  link.href = url;
+  link.download = `delta-${analytics.mode}-executed-trades.csv`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+async function loadDiagnostics() {
+  if (diagnostics.loading) return;
+  diagnostics.loading = true;
+  const status = $("terminalDiagnosticsStatus");
+  status.textContent = "Checking server settings…";
+  status.classList.remove("neg");
+  try {
+    const data = await api("/api/settings/diagnostics");
+    diagnostics.data = data;
+    const flag = value => value ? "Enabled" : "Disabled";
+    $("terminalRuntimeMode").textContent = String(data.mode).toUpperCase();
+    $("terminalDashboardAuth").textContent = flag(data.dashboard_auth_enabled);
+    $("terminalFxRate").textContent = isNum(data.fx_rate_inr) ? nf2.format(data.fx_rate_inr) : "—";
+    $("terminalMaskedKey").textContent = data.api_key_masked || "Not configured";
+    $("terminalLiveFlag").textContent = flag(data.live_trading_enabled);
+    $("terminalAutoBotFlag").textContent = flag(data.auto_bot_live_enabled);
+    $("terminalPublicIp").textContent = data.server_public_ipv4 || "Unavailable";
+    $("terminalCopyIp").disabled = !data.server_public_ipv4;
+    $("terminalTelegramFlag").textContent = data.telegram_configured ? "Configured" : "Not configured";
+    $("terminalTestTelegram").disabled = !data.telegram_configured || diagnostics.testingTelegram;
+    status.textContent = "";
+  } catch (e) {
+    status.textContent = `Diagnostics unavailable. ${e.message}`;
+    status.classList.add("neg");
+  } finally {
+    diagnostics.loading = false;
+  }
+}
+
+async function copyTerminalIp() {
+  const ip = diagnostics.data?.server_public_ipv4;
+  if (!ip) return;
+  const result = $("terminalIpResult");
+  try {
+    const copied = navigator.clipboard && await navigator.clipboard.writeText(ip).then(() => true, () => false);
+    if (!copied) {
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents($("terminalPublicIp"));
+      selection.removeAllRanges();
+      selection.addRange(range);
+      try {
+        if (!document.execCommand("copy")) throw new Error("Clipboard unavailable");
+      } finally {
+        selection.removeAllRanges();
+      }
+    }
+    result.className = "workspace-status pos";
+    result.textContent = "IP copied.";
+  } catch (_) {
+    result.className = "workspace-status neg";
+    result.textContent = "Copy was blocked. Select the address to copy it manually.";
+  }
+}
+
+async function runTerminalDiagnostic(kind) {
+  const telegram = kind === "telegram";
+  const button = $(telegram ? "terminalTestTelegram" : "terminalTestApi");
+  const result = $(telegram ? "terminalTelegramResult" : "terminalApiResult");
+  if (button.disabled) return;
+  if (telegram) diagnostics.testingTelegram = true;
+  button.disabled = true;
+  result.className = "workspace-status";
+  result.textContent = telegram ? "Sending alert…" : "Checking wallet access…";
+  try {
+    const data = await api(`/api/settings/test_${kind}`, { method: "POST" });
+    const latency = isNum(data.latency_ms) ? `${data.latency_ms} ms` : "";
+    if (!data.ok) throw new Error([data.error || "Check failed.", latency].filter(Boolean).join(" · "));
+    result.classList.add("pos");
+    result.textContent = telegram ? "Test alert sent." : `Connected · ${latency}`;
+  } catch (e) {
+    result.classList.add("neg");
+    result.textContent = e.message;
+  } finally {
+    if (telegram) diagnostics.testingTelegram = false;
+    button.disabled = telegram && !diagnostics.data?.telegram_configured;
+  }
+}
+
+function bindAnalyticsSettings() {
+  const more = $("terminalMoreToggle");
+  const menu = $("terminalMoreMenu");
+  more.onclick = () => setMoreMenu(more.getAttribute("aria-expanded") !== "true");
+  document.addEventListener("click", event => {
+    if (!more.contains(event.target) && !menu.contains(event.target)) setMoreMenu(false);
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || more.getAttribute("aria-expanded") !== "true") return;
+    setMoreMenu(false);
+    more.focus();
+  });
+  $("terminalCurrencyInr").onclick = () => changeDisplayCurrency("INR");
+  $("terminalCurrencyUsd").onclick = () => changeDisplayCurrency("USD");
+  for (const mode of ["paper", "live"]) {
+    $(mode === "paper" ? "analyticsPaper" : "analyticsLive").onclick = () => {
+      if (analytics.mode === mode) return;
+      analytics.mode = mode;
+      $("analyticsPair").value = "";
+      loadAnalytics();
+    };
+  }
+  $("analyticsPrevMonth").onclick = () => changeAnalyticsMonth(-1);
+  $("analyticsNextMonth").onclick = () => changeAnalyticsMonth(1);
+  $("analyticsMonth").onchange = event => {
+    if (!event.target.validity.valid || !event.target.value) {
+      event.target.value = analytics.month;
+      return;
+    }
+    analytics.month = event.target.value;
+    loadAnalytics();
+  };
+  $("analyticsSearch").oninput = renderAnalyticsTrades;
+  $("analyticsPair").onchange = renderAnalyticsTrades;
+  $("analyticsSide").onchange = renderAnalyticsTrades;
+  $("analyticsExport").onclick = exportAnalyticsCsv;
+  $("analyticsCalendar").onclick = event => {
+    const day = event.target.closest("[data-calendar-date]");
+    if (!day) return;
+    $("analyticsCalendar").querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+    day.setAttribute("aria-pressed", "true");
+    analytics.day = day.dataset.calendarDate;
+    $("analyticsDayDetail").textContent = calendarDayDetail(analytics.day);
+  };
+  $("terminalCopyIp").onclick = copyTerminalIp;
+  $("terminalTestApi").onclick = () => runTerminalDiagnostic("api");
+  $("terminalTestTelegram").onclick = () => runTerminalDiagnostic("telegram");
+}
+
 async function main() {
   bindTerminalShell();
   bindTerminalLayout();
@@ -3379,10 +3693,11 @@ async function main() {
   bindManual();
   bindDataLab();
   bindStrategyLab();
+  bindAnalyticsSettings();
   const applyHashView = () => {
     const h = (location.hash || "").replace(/^#\/?/, "");
     if (h === "research") showView("lab");
-    else if (h === "bot" || h === "manual" || h === "data" || h === "strategies" || h === "lab") showView(h);
+    else if (["bot", "manual", "data", "strategies", "lab", "analytics", "settings"].includes(h)) showView(h);
   };
   applyHashView();
   if (terminal.view !== "bot") refreshBotView();

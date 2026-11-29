@@ -105,9 +105,11 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 import bot_ops  # noqa: E402  (Step 7: /api/bot/* operations router)
 import manual_trade  # noqa: E402  (Step 8: /api/products/catalog + /api/manual/* terminal)
+import terminal_api  # noqa: E402  (Journal analytics and diagnostics)
 
 app.include_router(bot_ops.router)
 app.include_router(manual_trade.router)
+app.include_router(terminal_api.router)
 
 
 # --------------------------------------------------------------------------- #
