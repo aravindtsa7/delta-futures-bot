@@ -90,7 +90,7 @@ TRANSITIONS: dict[str, set[str]] = {
 }
 BLOCKING_STATES = ("DISPATCHING", "OUTCOME_UNKNOWN", "ACKNOWLEDGED", "PARTIALLY_FILLED")
 UNRESOLVED_STATES = ("DISPATCHING", "OUTCOME_UNKNOWN")
-# Only these margin-mode rejections are benign, and only after a readback shows isolated (F09).
+# These margin-mode rejections are benign when a readback shows isolated (F09).
 BENIGN_MARGIN_CODES = (
     "margin_mode_already_set",
     "already_in_isolated_margin_mode",
@@ -2162,14 +2162,32 @@ class ExecutionEngine:
 
     # -- exchange-backed manual trading (Step 8B; Step 9 gates) ---------------------------------------- #
     def read_margin_mode(self) -> str | None:
-        """Account margin mode from trading_preferences, margined positions, or wallet balances."""
-        try:
-            prefs = self.client.get_trading_preferences() or {}
-        except Exception:  # noqa: BLE001
-            prefs = {}
-        mm = prefs.get("margin_mode")
-        if mm not in (None, ""):
-            return str(mm)
+        """Read account margin mode from preferences, profile, positions, or wallet balances."""
+
+        def account_fields(payload: Any) -> Iterator[dict[str, Any]]:
+            if isinstance(payload, dict):
+                yield payload
+                for key in ("result", "user"):
+                    yield from account_fields(payload.get(key))
+
+        portfolio_enabled = None
+        for get_account in (
+            lambda: self.client.get_trading_preferences(),
+            lambda: self.client._get("/v2/profile", auth=True),
+        ):
+            try:
+                payload = get_account()
+            except Exception:  # noqa: BLE001
+                continue
+            for fields in account_fields(payload):
+                mode = fields.get("margin_mode")
+                if isinstance(mode, str) and mode.strip():
+                    return mode.strip().lower()
+                flag = fields.get("portfolio_margin_enabled")
+                if portfolio_enabled is None and isinstance(flag, bool):
+                    portfolio_enabled = flag
+        if portfolio_enabled is True:
+            return "portfolio"
         if hasattr(self.client, "get_margined_positions"):
             try:
                 for pos in self.client.get_margined_positions() or []:
@@ -2187,24 +2205,23 @@ class ExecutionEngine:
                         return "isolated"
             except Exception:  # noqa: BLE001
                 pass
-        return None
+        return "isolated" if portfolio_enabled is False else None
 
     def ensure_isolated_margin(self) -> dict[str, Any]:
-        """PUT /v2/users/margin_mode isolated. Only a rejection that a readback confirms is 'isolated' is benign;
-        every other rejection propagates (F09), so callers never cache a failed switch as success."""
+        """Ensure isolated margin using readback or an explicit exchange confirmation."""
         try:
             r = self.client.set_margin_mode("isolated")
         except DeltaAPIError as exc:
             text = json.dumps(exc.error).lower()
             code = str(exc.code or "").lower()
-            try:
-                mode = self.read_margin_mode()
-            except ExchangeError:
-                mode = None
-            is_benign = (
-                code in BENIGN_MARGIN_CODES
-                or "already in isolated" in text
+            already_isolated = code != "cant_switch_with_open_orders_or_positions" and (
+                code in {"same_margin_mode", "already_in_selected_margin_mode", "no_change"}
                 or "already isolated" in text
+            )
+            is_benign = (
+                already_isolated
+                or code in BENIGN_MARGIN_CODES
+                or "already in isolated" in text
                 or "already in selected margin mode" in text
                 or "same margin mode" in text
                 or "cant_switch_with_open_orders_or_positions" in text
@@ -2213,9 +2230,14 @@ class ExecutionEngine:
             )
             if not is_benign:
                 raise
-            if mode != "isolated":
-                raise ExchangeError(f"margin mode switch refused ({exc.error}) and the readback shows {mode!r}, not isolated") from exc
-            return {"margin_mode": "isolated", "changed": False, "verified_by": "readback", "note": str(exc.error)}
+            try:
+                readback = self.read_margin_mode()
+            except ExchangeError:
+                readback = None
+            if readback != "isolated" and not (already_isolated and readback is None):
+                raise ExchangeError(f"margin mode switch refused ({exc.error}) and the readback shows {readback!r}, not isolated") from exc
+            verified_by = "readback" if readback == "isolated" else "exchange"
+            return {"margin_mode": "isolated", "changed": False, "verified_by": verified_by, "note": str(exc.error)}
         got = (r or {}).get("margin_mode")
         if got not in (None, "", "isolated"):
             raise ExchangeError(f"margin mode switch answered {got!r}, not isolated")
