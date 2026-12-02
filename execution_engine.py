@@ -2463,16 +2463,54 @@ class ExecutionEngine:
         start, end = int(p["opened_at_us"]) - 5_000_000, self.clock() + 1_000_000
         own = {str(r[0]) for r in self.store.q("SELECT exchange_order_id FROM order_intents WHERE mode=? AND symbol=? AND "
                                                "exchange_order_id IS NOT NULL", (self.mode, symbol))}
-        own |= {r[0] for r in self.store.q("SELECT exit_order_id FROM trade_history WHERE mode=? AND symbol=? AND opened_at_us=? "
-                                           "AND exit_order_id IS NOT NULL", (self.mode, symbol, p["opened_at_us"]))}
+        own |= {r[0] for r in self.store.q("SELECT exit_order_id FROM trade_history WHERE mode=? AND symbol=? AND "
+                                           "(opened_at_us=? OR closed_at_us>=?) AND exit_order_id IS NOT NULL",
+                                           (self.mode, symbol, p["opened_at_us"], start))}
         booked = self.store.booked_fill_ids(symbol)
-        fills = [f for f in self.client.get_fills(p["product_id"], start, end)
-                 if str(f.get("id")) not in booked and str(f.get("order_id")) not in own]
+
+        def unbooked_fills() -> list[dict[str, Any]]:
+            return [f for f in self.client.get_fills(p["product_id"], start, end)
+                    if str(f.get("id")) not in booked and str(f.get("order_id")) not in own]
+
         exit_side = "sell" if d == 1 else "buy"
         if ex * j <= 0 or abs(ex) < abs(j):
             q = abs(j) if ex * j <= 0 else abs(j) - abs(ex)
-            return self._book_external_exit(p, [f for f in fills if f.get("side") == exit_side], q, end, flipped=ex * j < 0)
-        return self._book_external_add(p, [f for f in fills if f.get("side") != exit_side], abs(ex) - abs(j), pos)
+            flipped = ex * j < 0
+            if fill := self._protective_exit_fill(p, q, exit_side, own):
+                return self._book_external_exit(p, [fill], q, end, flipped=flipped)
+
+            # Delta can report the position reduction before indexing the fills.
+            for attempt in range(4):
+                if attempt:
+                    self.sleep(1.5)
+                fills = [f for f in unbooked_fills() if f.get("side") == exit_side]
+                if sum(int(f["size"]) for f in fills) >= q:
+                    break
+            return self._book_external_exit(p, fills, q, end, flipped=flipped)
+        return self._book_external_add(p, [f for f in unbooked_fills() if f.get("side") != exit_side], abs(ex) - abs(j), pos)
+
+    def _protective_exit_fill(self, p: Any, q: int, exit_side: str, own: set[str]) -> dict[str, Any] | None:
+        """Use a terminal bracket order's average when it accounts for the observed reduction."""
+        for oid in (p["sl_order_id"], p["tp_order_id"]):
+            if not oid or str(oid) in own:
+                continue
+            try:
+                order = self.client.get_order_by_id(oid)
+            except ExchangeError:
+                continue
+            if not order or str(order.get("state")).lower() not in ("closed", "filled"):
+                continue
+            if order.get("side") not in (None, exit_side):
+                continue
+            try:
+                price = float(order.get("average_fill_price"))
+                size = order.get("size")
+                filled = (q if size in (None, "") else int(size)) - int(order.get("unfilled_size") or 0)
+            except (TypeError, ValueError):
+                continue
+            if filled == q and math.isfinite(price) and price > 0:
+                return {"id": f"ord-{oid}-cum{filled}", "order_id": oid, "side": exit_side, "size": filled, "price": price}
+        return None
 
     def _fill_rows(self, fills: list[dict[str, Any]], symbol: str, role: str, cv: float) -> list[dict[str, Any]]:
         return [{"fill_id": str(f["id"]), "intent_id": None, "order_id": str(f.get("order_id")), "symbol": symbol, "role": role,
