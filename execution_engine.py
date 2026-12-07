@@ -487,6 +487,11 @@ CREATE TABLE IF NOT EXISTS events (
 """
 
 
+def loss_streak_floor(con: sqlite3.Connection, mode: str) -> int:
+    return con.execute("SELECT max(at_us) FROM events WHERE mode=? AND kind IN ('loss_streak_halt','manual_halt_cleared')",
+                       (mode,)).fetchone()[0] or 0
+
+
 class StateStore:
     def __init__(self, path: Path | str, clock: Callable[[], int] = now_us):
         self.path = Path(path)
@@ -642,6 +647,23 @@ class StateStore:
         with self.tx() as c:
             c.execute("UPDATE bot_config_state SET halted=?, halt_reason=?, halt_until_us=?, updated_at_us=? WHERE id=1",
                       (int(halted), reason, until_us, self.clock()))
+
+    def clear_halt(self, mode: str) -> int:
+        import paper_accounts
+
+        with self.tx() as c:
+            cfg = self.config()
+            if cfg is None or cfg["mode"] != mode:
+                raise paper_accounts.AccountError(409, f"An initialized {mode.upper()} journal is required.")
+            at_us = self.clock()
+            resets = [f"{name}=0" for name in ("loss_streak", "consecutive_losses") if name in cfg.keys()]
+            assignments = ",".join(["halted=0", "halt_reason=NULL", "halt_until_us=NULL", "updated_at_us=?", *resets])
+            c.execute(f"UPDATE bot_config_state SET {assignments} WHERE id=1", (at_us,))
+            if "halted" in self._cols("symbol_state"):
+                c.execute("UPDATE symbol_state SET halted=0 WHERE mode=?", (mode,))
+            c.execute("INSERT INTO events(at_us,mode,level,kind,detail) VALUES(?,?,'INFO','manual_halt_cleared',?)",
+                      (at_us, mode, json.dumps({"previous_halt_reason": cfg["halt_reason"], "reset_loss_streak": True})))
+            return at_us
 
     def set_bound_user(self, user_id: int) -> None:
         with self.tx() as c:

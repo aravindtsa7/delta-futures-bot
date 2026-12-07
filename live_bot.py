@@ -165,7 +165,7 @@ class InstanceLock:
 # Control channel: the dashboard drops command files; the running bot (sole DB writer) executes them
 # --------------------------------------------------------------------------- #
 CONTROL_DIR = settings.data_path / "bot_control"
-CONTROL_COMMANDS = ("pause", "resume", "flatten", "stop", "daily_loss_limit")
+CONTROL_COMMANDS = ("pause", "resume", "flatten", "stop", "daily_loss_limit", "clear_halt")
 
 
 class ControlChannel:
@@ -357,8 +357,7 @@ class LiveBotRunner:
         self.disconnects_since_ready = 0
         self.day: int | None = None
         self.day_start_equity: float | None = None
-        ev = self.store.one("SELECT max(at_us) AS t FROM events WHERE kind='loss_streak_halt' AND mode=?", (mode,))
-        self.streak_floor_us = int(ev["t"]) if ev and ev["t"] else 0
+        self.streak_floor_us = ee.loss_streak_floor(self.store.conn, mode)
 
     def close(self) -> None:
         if self.store is not None:
@@ -1082,10 +1081,10 @@ class LiveBotRunner:
                 request = bot_ops.PaperAccountRequest(**args)
                 if request.mode != self.mode:
                     raise paper_accounts.AccountError(409, 'Settings target does not match this runner mode.')
-                if self.mode!='paper':
-                    self.engine.sync_exchange_wallet()
+                wallet_verified = bot_ops.verify_limit_wallet(self.store.path, request, self.engine.sync_exchange_wallet)
                 result = paper_accounts.apply(self.store.path, ee.BOT_PROFILES_FILE, bot_ops.PATHS['backups'],
-                                              'daily_limit', request.model_dump(exclude_defaults=True), store=self.store)
+                                              'daily_limit', request.model_dump(exclude_defaults=True), store=self.store,
+                                              wallet_verified=wallet_verified)
                 self.engine.refresh_account_settings()
                 self.profiles = self.engine.profiles
                 if hasattr(self.market, 'profiles'):
@@ -1093,6 +1092,17 @@ class LiveBotRunner:
                 return result
             except paper_accounts.AccountError as exc:
                 return {'ok':False, 'status':exc.status, 'error':exc.detail}
+        if cmd == "clear_halt":
+            import paper_accounts
+
+            if args.get("mode") != self.mode or args.get("reset_loss_streak") is not True:
+                return {"ok": False, "status": 409, "error": "Halt reset must target the runner's mode and reset the loss streak."}
+            try:
+                paper_accounts.assert_ready(self.store.path)
+                self.streak_floor_us = self.store.clear_halt(self.mode)
+            except paper_accounts.AccountError as exc:
+                return {"ok": False, "status": exc.status, "error": exc.detail}
+            return {"ok": True}
         if cmd == "pause":
             self.store.set_entries_paused(True)
             self.store.event("INFO", "entries_paused", None, args, self.mode)
