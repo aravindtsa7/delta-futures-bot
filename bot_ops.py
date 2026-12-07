@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 import pandas as pd
@@ -349,7 +349,8 @@ def loss_streak(trades: list[sqlite3.Row], floor_us: int) -> int:
 
 
 def read_status(with_market: bool = True, with_signals: bool = True, mode: str | None = None,
-                paper_session_id: str | None = None, evaluation_offset: int = 0) -> dict[str, Any]:
+                paper_session_id: str | None = None, evaluation_offset: int = 0, *,
+                with_exchange: bool = True) -> dict[str, Any]:
     run, info = runner()
     proc = process_state()
     if proc.get("state") == "stopping" and not run:
@@ -388,7 +389,7 @@ def read_status(with_market: bool = True, with_signals: bool = True, mode: str |
                     signals=sigs,
                     deployed_strategies=dep["deployed"],
                     deployed_summary=dep)
-        return _clean(_exchange_status(base, jmode) if jmode in ("live", "testnet") else base)
+        return _clean(_exchange_status(base, jmode) if with_exchange and jmode in ("live", "testnet") else base)
     try:
         cfg = con.execute("SELECT * FROM bot_config_state WHERE id=1").fetchone()
         mode = cfg["mode"] if cfg else jmode
@@ -410,7 +411,7 @@ def read_status(with_market: bool = True, with_signals: bool = True, mode: str |
             last_ready_stale = True
         else:
             last_ready_stale = False
-        floor = con.execute("SELECT max(at_us) FROM events WHERE kind='loss_streak_halt' AND mode=?", (mode,)).fetchone()[0] or 0
+        floor = ee.loss_streak_floor(con, mode)
         unknown = con.execute("SELECT count(*) FROM order_intents WHERE mode=? AND state='OUTCOME_UNKNOWN'", (mode,)).fetchone()[0]
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         evaluations = con.execute(
@@ -467,7 +468,7 @@ def read_status(with_market: bool = True, with_signals: bool = True, mode: str |
         entries_paused=bool(cfg["entries_paused"]) if cfg and "entries_paused" in cfg.keys() else False,
         daily_halted=halted, halt_reason=cfg["halt_reason"] if halted else None,
         halt_until=us_iso(cfg["halt_until_us"]) if halted and cfg["halt_until_us"] else None,
-        loss_streak=loss_streak(trades, int(floor)), max_consecutive_losses=lb.MAX_CONSECUTIVE_LOSSES,
+        loss_streak=loss_streak(trades, floor), max_consecutive_losses=lb.MAX_CONSECUTIVE_LOSSES,
         ws_generation=None if last_ready_stale else rdet.get("ws_generation"),
         last_reconciled_at=us_iso(last_ready["at_us"]) if last_ready else None,
         last_reconcile_issues=rdet.get("issues"), outcome_unknown_intents=unknown,
@@ -504,7 +505,7 @@ def read_status(with_market: bool = True, with_signals: bool = True, mode: str |
         deployed_strategies=(dep := deployed_summary_view(sigs) if not archived else {'deployed':{}})["deployed"],
         deployed_summary=dep,
     )
-    return _clean(_exchange_status(base, mode) if mode in ("live", "testnet") else base)
+    return _clean(_exchange_status(base, mode) if with_exchange and mode in ("live", "testnet") else base)
 
 
 def _exchange_status(base: dict[str, Any], mode: str) -> dict[str, Any]:
@@ -597,6 +598,44 @@ class NewPaperSessionRequest(PaperAccountRequest):
     confirmed_equity_inr: float
 
 
+class ClearHaltRequest(BaseModel):
+    mode: Literal['paper', 'live', 'testnet']
+    reset_loss_streak: Literal[True]
+
+
+@router.post('/clear_halt')
+def clear_halt(req: ClearHaltRequest) -> dict[str, Any]:
+    mode = req.mode
+    db = mode_db(mode)
+    with _op_lock:
+        lock = None
+        try:
+            if not db.exists():
+                raise HTTPException(409, f'An initialized {mode.upper()} journal is required.')
+            running, info = runner()
+            if running and (info or {}).get('mode') == mode:
+                result = _send('clear_halt', 15, req.model_dump())
+                if not result.get('ok'):
+                    raise HTTPException(result.get('status') or 503, result.get('error', 'Runner could not clear the halt.'))
+            else:
+                if not running:
+                    lock = lb.InstanceLock(PATHS['lock'], 'paper-account-settings')
+                store = ee.StateStore(db)
+                try:
+                    store.clear_halt(mode)
+                finally:
+                    store.close()
+        except (lb.BotAlreadyRunningError, ee.StateStoreLockedError) as exc:
+            raise HTTPException(409, 'The journal writer changed or is busy. Refresh and retry.') from exc
+        except paper_accounts.AccountError as exc:
+            raise HTTPException(exc.status, exc.detail) from exc
+        finally:
+            if lock is not None:
+                lock.release()
+    status = read_status(mode=mode, with_market=False, with_signals=False, with_exchange=False)
+    return {'ok': True, 'mode': mode, 'halted': False, 'loss_streak': 0, 'status': status}
+
+
 @router.get('/paper/sessions')
 def paper_sessions(paper_session_id: str | None = None) -> dict[str, Any]:
     try:
@@ -617,18 +656,55 @@ def bot_process() -> dict[str, Any]:
 @router.get('/paper/settings')
 def account_settings(mode: Literal['paper','live','testnet'] = 'paper') -> dict[str, Any]:
     try:
-        status = (read_status(mode=mode, with_market=False, with_signals=False)
-                  if mode!='paper' and not paper_accounts.pending_path(mode_db(mode)).exists() else None)
-        if status and not status.get('exchange', {}).get('connected'):
-            raise HTTPException(503, status.get('exchange', {}).get('error', 'Delta wallet unavailable'))
-        account = paper_accounts.describe(mode_db(mode), mode)
-        if status:
-            account.update(equity_inr=status['wallet']['wallet_equity_inr'],
-                           positions=len(status['positions']))
+        db = mode_db(mode)
+        account = _local_account(db, mode)
+        if mode != 'paper' and not account.get('initialized'):
+            status = read_status(mode=mode, with_market=False, with_signals=False)
+            if not status.get('exchange', {}).get('connected'):
+                raise HTTPException(503, status.get('exchange', {}).get('error', 'Delta wallet unavailable'))
+            account = paper_accounts.describe(db, mode)
         return _clean({**account, 'account_settings':account, 'paper_account':account if mode=='paper' else None,
                        'historical_session':False})
     except paper_accounts.AccountError as exc:
         raise HTTPException(exc.status, exc.detail) from exc
+
+
+def _local_account(db: Path, mode: str) -> dict[str, Any]:
+    try:
+        return paper_accounts.describe(db, mode)
+    except paper_accounts.AccountError as exc:
+        if mode == 'paper' or exc.status != 503:
+            raise
+        return {}  # The exchange journal still needs its first wallet observation.
+
+
+def verify_limit_wallet(db: Path, req: PaperAccountRequest, refresh: Callable[[], Any]) -> bool:
+    """Initialized settings can be saved offline; clearing a daily-loss halt requires fresh equity."""
+    if req.mode == 'paper' or paper_accounts.pending_path(db).exists():
+        return False
+    account = _local_account(db, req.mode)
+    if not account.get('initialized'):
+        refresh()
+        return True
+    if paper_accounts.is_daily_loss_halt(account) and req.daily_loss_limit_pct > account['daily_loss_limit_pct']:
+        try:
+            refresh()
+        except (ExchangeError, httpx.HTTPError):
+            return False
+        return True
+    return False
+
+
+def _refresh_settings_wallet(mode: str) -> None:
+    import manual_trade as manual
+
+    wallet = manual.wallet_from_balances(manual.client_for(mode, read_only=True).get_wallet_balances())
+    store = ee.StateStore(mode_db(mode))
+    try:
+        store.init_config(mode, {})
+        store.record_exchange_wallet(mode, wallet)
+    finally:
+        store.close()
 
 
 def _paper_account_operation(operation: str, req: PaperAccountRequest) -> dict[str, Any]:
@@ -650,16 +726,10 @@ def _paper_account_operation(operation: str, req: PaperAccountRequest) -> dict[s
                     return result
                 if not running:
                     lock = lb.InstanceLock(PATHS['lock'], 'paper-account-settings')
-                if mode!='paper' and not paper_accounts.pending_path(mode_db(mode)).exists():
-                    import manual_trade as manual
-                    wallet = manual.wallet_from_balances(manual.client_for(mode, read_only=True).get_wallet_balances())
-                    store = ee.StateStore(mode_db(mode))
-                    try:
-                        store.init_config(mode, {})
-                        store.record_exchange_wallet(mode, wallet)
-                    finally:
-                        store.close()
-                result = paper_accounts.apply(mode_db(mode), ee.BOT_PROFILES_FILE, PATHS['backups'], operation, body)
+                db = mode_db(mode)
+                wallet_verified = verify_limit_wallet(db, req, lambda: _refresh_settings_wallet(mode))
+                result = paper_accounts.apply(db, ee.BOT_PROFILES_FILE, PATHS['backups'], operation, body,
+                                              wallet_verified=wallet_verified)
                 _cache.pop('signals',None)
                 return result
             if mode!='paper':

@@ -598,7 +598,10 @@
         <div id="botMsg" class="bot-msg hint"></div>
         <div id="botProcessStatus" class="hint" role="status">Runner process: UNKNOWN; awaiting verification.</div>
       </section>
-    <div id="botAlert" class="bot-alert is-hidden" role="status" aria-live="polite"></div>
+    <div id="botAlert" class="bot-alert is-hidden">
+      <span id="botAlertText" role="status"></span>
+      <button type="button" id="botClearHalt" class="btn btn-sm btn-accent-outline is-hidden">Clear Halt &amp; Reset Streak</button>
+    </div>
     <section class="kpis bot-kpis" id="botKpis" aria-label="Bot telemetry"></section>
     <div class="bot-workspace-grid">
     <section class="panel workspace-card" data-ui-tabs="botEvidence">
@@ -642,8 +645,8 @@
           </div>
           <span id="paperAccountBlockers" class="hint" role="status"></span>
         </div>
-        <details class="account-audit"><summary>Applied account &amp; risk details</summary>
         <div id="paperAccountApplied" class="hint"></div>
+        <details class="account-audit"><summary>Account &amp; risk details</summary>
         <div id="paperAccountDraft" class="hint"></div>
         <div class="hint">Daily limits (0.5–95%) can be updated with open positions and while the runner is active. Raising the limit clears a daily-loss halt when the loss fits the new allowance. Other halts and manual pauses remain. Paper capital changes require a stopped, settled account and a new session.</div>
         </details>

@@ -1551,8 +1551,20 @@ function paperDraftPreview() {
     : "Enter a daily loss percentage between 0.5% and 95%.";
   if (!a?.initialized) { $("paperAccountDraft").textContent = "Initialize a paper account or refresh the Delta wallet to load applied values."; return; }
   $("paperAccountDraft").textContent = valid
-    ? `Draft allowance ${inr(baseline * limit / 100, false)}. Applied daily limit ${a.daily_loss_limit_pct}%. Click Update Daily Loss Limit to save.`
+    ? `Draft allowance ${inr(baseline * limit / 100, false)}. Click Update limit to save.`
     : "Daily Loss Limit must be between 0.5% and 95%.";
+}
+
+function renderBotHaltAlert(s, account, mode, archive) {
+  const current = (s.journal_mode || s.mode) === mode;
+  const halted = (current ? s.daily_halted : undefined) ?? account?.halted;
+  const notices = [];
+  if (current && s.wallet_provisional) notices.push(`Funding settlements pending (${(s.pending_funding || []).length}). Wallet P&L is provisional; new entries are blocked while protective management continues.`);
+  if (halted) notices.push(`Account halted: ${(current && s.halt_reason) || account?.halt_reason || "review account risk and runner diagnostics"}.`);
+  $("botAlertText").textContent = notices.join(" ");
+  $("botAlert").classList.toggle("is-hidden", notices.length === 0);
+  $("botClearHalt").classList.toggle("is-hidden", !halted || archive || (mode !== "paper" && mode !== "live"));
+  $("botClearHalt").disabled = paperAccountUi.busy || bot.busy;
 }
 
 function renderPaperAccount(s) {
@@ -1563,6 +1575,7 @@ function renderPaperAccount(s) {
   const catalog = (matchingCatalog ? paperAccountUi.catalog : null) || (isPaper ? s.paper_session_catalog : null) || a || {};
   const archive = isPaper && (!!paperAccountUi.session || !!(paperAccountUi.catalog ? catalog.historical_session : s.historical_session));
   const loadingSession = isPaper && paperAccountUi.catalog && paperAccountUi.loadedSession !== paperAccountUi.session;
+  renderBotHaltAlert(s, a, mode, archive);
   $("paperAccountCard").classList.toggle("hidden", false);
   $("accountSettingsTitle").textContent = `${mode.toUpperCase()} Account Settings`;
   $("paperCapitalField").classList.toggle("hidden", !isPaper);
@@ -1575,7 +1588,7 @@ function renderPaperAccount(s) {
   if (loadingSession) blockers.push("Loading selected session.");
   if (archive) blockers.push("Archived session is read-only.");
   if (paperAccountUi.accountError) blockers.push(`Account verification failed: ${paperAccountUi.accountError}`);
-  if (paperAccountUi.statusError) blockers.push(`Status verification failed: ${paperAccountUi.statusError}`);
+  if (isPaper && paperAccountUi.statusError) blockers.push(`Status verification failed: ${paperAccountUi.statusError}`);
   const binding = paperAccountUi.draftBinding;
   if (paperAccountUi.dirty && binding && (binding.mode || "paper") === mode &&
       (binding.session_id !== catalog.session_id || binding.revision !== catalog.revision))
@@ -1594,7 +1607,7 @@ function renderPaperAccount(s) {
   if (loadingSession) $("paperAccountApplied").textContent = "Loading selected session…";
   else if (!a?.initialized) $("paperAccountApplied").textContent = isPaper ? "No persisted paper wallet. Start New Paper Session to initialize it." : "Loading the real Delta wallet and applied daily limit…";
   else {
-    $("paperAccountApplied").textContent = `${archive ? "ARCHIVED · read only. " : "Applied: "}${isPaper ? "Capital" : "Delta wallet"} ${inr(isPaper ? a.capital_inr : a.equity_inr, false)} · Daily loss ${a.daily_loss_limit_pct}% · Allowance ${inr(a.allowance_inr, false)}. Basis: ${a.baseline_basis}, ${a.baseline_date_utc || "not initialized"} UTC, ${inr(a.daily_baseline_inr, false)}. ${a.halted ? "HALTED · " + (a.halt_reason || "") : "not halted"}.`;
+    $("paperAccountApplied").textContent = `${archive ? "ARCHIVED · read only. " : "Applied: "}Daily loss ${a.daily_loss_limit_pct}% · ${isPaper ? "Capital" : "Delta wallet"} ${inr(isPaper ? a.capital_inr : a.equity_inr, false)} · Allowance ${inr(a.allowance_inr, false)}. Basis: ${a.baseline_basis}, ${a.baseline_date_utc || "not initialized"} UTC, ${inr(a.daily_baseline_inr, false)}. ${a.halted ? "HALTED · " + (a.halt_reason || "") : "Account active"}.`;
     const key = `${mode}:${catalog.session_id}:${catalog.revision}`;
     if (!archive && !paperAccountUi.dirty && paperAccountUi.draftKey !== key) {
       if (isPaper) $("paperCapitalInput").value = a.capital_inr;
@@ -1614,7 +1627,7 @@ function renderPaperAccount(s) {
   $("paperLimitSave").disabled = !!blocked || !!pending || !validLimit || !a?.initialized || !limitDiffers;
   $("paperSessionNew").disabled = !isPaper || !!blocked || !!pending || resetBlockers.length > 0 || !a || !validLimit || !Number.isFinite(capital) || capital <= 0;
   $("paperAccountRetry").classList.toggle("hidden", !pending || archive);
-  $("paperAccountRetry").disabled = archive || loadingSession || paperAccountUi.busy || bot.busy || !!paperAccountUi.accountError || !!paperAccountUi.statusError;
+  $("paperAccountRetry").disabled = archive || loadingSession || paperAccountUi.busy || bot.busy || !!paperAccountUi.accountError || (isPaper && !!paperAccountUi.statusError);
   for (const preset of [4,5,10,25,50]) {
     $("dailyPreset" + preset).disabled = archive || paperAccountUi.busy || !!pending || !a?.initialized;
     $("dailyPreset" + preset).classList.toggle("active", limit === preset);
@@ -1645,6 +1658,33 @@ function renderPaperAccount(s) {
   }
 }
 
+async function clearBotHalt() {
+  const button = $("botClearHalt"), mode = botSelectedMode();
+  if (button.disabled || button.classList.contains("is-hidden") || bot.busy ||
+      !window.confirm("Clear halt and reset consecutive loss streak to 0?")) return;
+  paperAccountUi.busy = true;
+  ++paperAccountUi.loadSeq;
+  ++paperAccountUi.accountSeq;
+  renderPaperAccount();
+  try {
+    const result = await api("/api/bot/clear_halt", {method:"POST", body:JSON.stringify({mode,reset_loss_streak:true})});
+    const {daily_halted, halt_reason, halt_until, loss_streak, paper_account} = result.status;
+    const account = accountForMode();
+    if (account) Object.assign(account, {halted:daily_halted,halt_reason,halt_until_us:paper_account?.halt_until_us ?? null});
+    const current = bot.status;
+    if (current && (current.journal_mode || current.mode) === mode) {
+      Object.assign(current, {daily_halted,halt_reason,halt_until,loss_streak,paper_account});
+      renderBot(current);
+    }
+    toast("Halt cleared and consecutive loss streak reset to 0.");
+  } catch (e) {
+    toast(`Could not clear halt: ${e.message}`, true);
+  } finally {
+    paperAccountUi.busy = false;
+    await loadBotStatus();
+  }
+}
+
 async function paperAccountAction(operation, retry = false) {
   const mode = botSelectedMode(), isPaper = mode === "paper", isNew = operation === "new_session";
   if (paperAccountUi.busy || isPaper && (paperAccountUi.session || paperAccountUi.catalog?.historical_session || bot.status?.historical_session)) return;
@@ -1653,7 +1693,7 @@ async function paperAccountAction(operation, retry = false) {
   const a = accountForMode();
   if (!a || (!a.initialized && operation !== "new_session" && !retry)) return;
   const process = paperAccountUi.process;
-  if (paperAccountUi.accountError || paperAccountUi.statusError || isNew &&
+  if (paperAccountUi.accountError || (isPaper && paperAccountUi.statusError) || isNew &&
       (paperAccountUi.stopping || process?.state !== "stopped" || a.positions || a.unresolved_intents || a.funding_obligations)) {
     $("paperAccountError").textContent = isNew ? "Stop the runner and resolve positions, intents and funding before starting a new paper session." : "Refresh account verification before applying settings.";
     return;
@@ -1676,7 +1716,8 @@ async function paperAccountAction(operation, retry = false) {
     }
     if (operation === "new_session" && !window.confirm(`${a.initialized ? `Archive the current paper session with equity ${inr(a.equity_inr, false)} and ${a.trade_count} trades?` : "Initialize a new paper account?"}\nNew capital: ${inr(capital, false)}; daily loss limit: ${limit}%.\nHistory will remain viewable. The new session starts STOPPED; it will not start trading automatically.`)) return;
     const binding = paperAccountUi.draftBinding || a;
-    request = {operation, body: {mode,request_id: crypto.randomUUID(), expected_session_id:binding.session_id,
+    const requestId = crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+    request = {operation, body: {mode,request_id: requestId, expected_session_id:binding.session_id,
       expected_revision:binding.revision, daily_loss_limit_pct:limit}};
     if (operation === "new_session") Object.assign(request.body,{capital_inr:capital,confirmed_equity_inr:a.equity_inr ?? 0});
   }
@@ -1705,8 +1746,10 @@ async function paperAccountAction(operation, retry = false) {
     }
     if (newSession) { paperAccountUi.session = ""; paperAccountUi.offset = 0; }
     $("paperAccountError").textContent = result.message;
+    if (!newSession) toast(`Daily loss limit saved at ${result.daily_loss_limit_pct ?? request.body.daily_loss_limit_pct}%.`);
   } catch (e) {
     $("paperAccountError").textContent = e.message;
+    if (request.operation === "daily_limit") toast(`Could not save daily loss limit: ${e.message}`, true);
     if (e.status && e.status < 500) {
       paperAccountUi.request = null;
       localStorage.removeItem(accountRequestKey(mode));
@@ -1723,6 +1766,7 @@ function initPaperAccount() {
   $("paperDraftReload").onclick = () => { paperAccountUi.dirty = false; paperAccountUi.draftKey = null; renderPaperAccount(); };
   $("paperSessionSelect").onchange = () => { paperAccountUi.session = $("paperSessionSelect").value; paperAccountUi.offset = 0; loadBotStatus(); };
   $("paperLimitSave").onclick = () => paperAccountAction("daily_limit");
+  $("botClearHalt").onclick = clearBotHalt;
   for (const limit of [4,5,10,25,50]) $("dailyPreset" + limit).onclick = () => {
     $("paperDailyLossInput").value = limit;
     paperAccountUi.dirty = true;
@@ -3294,12 +3338,6 @@ function renderBotLayoutStatus(s) {
   const running = !!s.runner.running;
   setBadge("botRunnerStatus", running ? "Runner running" : "Runner stopped", running ? "badge-ok" : "badge-bot-off");
   $("botEntriesActive").classList.toggle("hidden", !!s.entries_paused);
-  const notices = [];
-  if (s.wallet_provisional) notices.push(`Funding settlements pending (${(s.pending_funding || []).length}). Wallet P&L is provisional; new entries are blocked while protective management continues.`);
-  const account = accountForMode(s);
-  if (s.daily_halted || s.readiness_state === "HALTED" || account?.halted) notices.push(`Account halted: ${s.halt_reason || account?.halt_reason || "review account risk and runner diagnostics"}.`);
-  $("botAlert").textContent = notices.join(" ");
-  $("botAlert").classList.toggle("is-hidden", notices.length === 0);
 }
 
 function filterDataInventory() {

@@ -743,7 +743,7 @@ table.data td[colspan] { padding: 24px 16px; min-width: 220px; white-space: norm
 #botFlatten { margin-left: 4px; }
 .bot-msg:empty { display: none; }
 #botProcessStatus { font-size: 11px; color: var(--muted); }
-.bot-alert { background: rgba(240, 185, 11, .08); border: 1px solid rgba(240, 185, 11, .3); border-left: 3px solid var(--warn); border-radius: 9px; padding: 12px 14px; color: #f3c975; font-size: 12px; line-height: 1.6; }
+.bot-alert { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; background: rgba(240, 185, 11, .08); border: 1px solid rgba(240, 185, 11, .3); border-left: 3px solid var(--warn); border-radius: 9px; padding: 12px 14px; color: #f3c975; font-size: 12px; line-height: 1.6; }
 .bot-workspace-grid { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(330px, 1fr); gap: 16px; align-items: start; }
 .workspace-card { overflow: hidden; }
 .workspace-tabs { display: flex; align-items: center; gap: 3px; padding: 10px 12px; min-width: 0; max-width: 100%; overflow-x: auto; border-bottom: 1px solid var(--border); -webkit-overflow-scrolling: touch; }

@@ -107,7 +107,7 @@ def _account(con, mode='paper'):
 def describe(db, mode='paper'):
     reg = registry(db)
     pending = _read(pending_path(db))
-    result = dict(session_id=reg['active_id'], revision=reg['revision'], sessions=reg['sessions'],
+    result = dict(mode=mode, session_id=reg['active_id'], revision=reg['revision'], sessions=reg['sessions'],
                   pending={'operation':pending['operation'], 'body':pending['body']} if pending else None)
     if not Path(db).exists():
         return {**result, 'initialized':False}
@@ -200,7 +200,12 @@ def _finish(db, profiles_path, plan):
     return plan['response']
 
 
-def apply(db, profiles_path, backup_dir, operation, body, *, store=None):
+def is_daily_loss_halt(account):
+    reason = str(account.get('halt_reason') or '').lower().replace('_', ' ')
+    return account['halted'] and 'daily loss' in reason
+
+
+def apply(db, profiles_path, backup_dir, operation, body, *, store=None, wallet_verified=False):
     """Capital resets hold InstanceLock; a running daily edit uses the runner's owned StateStore.
 
     Journal/profile locks and the durable plan make both operations recoverable.
@@ -242,7 +247,7 @@ def apply(db, profiles_path, backup_dir, operation, body, *, store=None):
                     raise AccountError(409, 'Request ID was already used with different settings.')
                 return receipt['response']
             if body['expected_session_id'] != reg['active_id'] or body['expected_revision'] != reg['revision']:
-                raise AccountError(409, 'Paper account changed. Refresh the applied values and confirm again.')
+                raise AccountError(409, 'Account settings changed. Reload Applied Values and try again.')
             raw = _read(profiles_path, {})
             initializing = not db.exists()
             if initializing:
@@ -268,9 +273,8 @@ def apply(db, profiles_path, backup_dir, operation, body, *, store=None):
             now = datetime.now(timezone.utc)
             at_us = int(now.timestamp()*1_000_000)
             new_id = 'paper-'+uuid.uuid4().hex if operation=='new_session' else reg['active_id']
-            reason = str(account.get('halt_reason') or '').lower().replace('_',' ')
-            daily_halt_cleared = (operation=='daily_limit' and account['halted']
-                                  and 'daily loss' in reason and limit > account['daily_loss_limit_pct']
+            daily_halt_cleared = (operation=='daily_limit' and (mode=='paper' or wallet_verified)
+                                  and is_daily_loss_halt(account) and limit > account['daily_loss_limit_pct']
                                   and account['equity_inr'] > account['daily_baseline_inr']*(1-limit/100))
             response = dict(ok=True, operation=operation, session_id=new_id, previous_session_id=reg['active_id'],
                             capital_inr=target_capital, daily_loss_limit_pct=limit, previous_equity_inr=account['equity_inr'],
